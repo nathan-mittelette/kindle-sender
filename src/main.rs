@@ -46,6 +46,11 @@ async fn main() {
         Commands::Send {} => {
             if let Err(e) = commands::execute_send_command().await {
                 error!("Command failed: {}", e);
+                let mut source = std::error::Error::source(&e);
+                while let Some(cause) = source {
+                    error!("  caused by: {}", cause);
+                    source = cause.source();
+                }
                 std::process::exit(1);
             }
         }

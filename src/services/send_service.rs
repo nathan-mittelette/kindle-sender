@@ -122,9 +122,10 @@ impl<'a> SendService<'a> {
         );
 
         if failure_count > 0 {
-            return Err(KindleError {
-                message: format!("Failed to process {} files", failure_count),
-            });
+            return Err(KindleError::new(format!(
+                "Failed to process {} files",
+                failure_count
+            )));
         }
 
         Ok(())

@@ -49,21 +49,19 @@ impl<'a> KindleService<'a> {
         let client = Client::new();
 
         // Read the file and encode it in base64
-        let mut file = File::open(file_path).map_err(|e| KindleError {
-            message: format!("Failed to open file: {}", e),
+        let mut file = File::open(file_path).map_err(|e| {
+            KindleError::with_source(format!("Failed to open file: {}", file_path), e)
         })?;
         let mut buffer = Vec::new();
-        file.read_to_end(&mut buffer).map_err(|e| KindleError {
-            message: format!("Failed to read file: {}", e),
+        file.read_to_end(&mut buffer).map_err(|e| {
+            KindleError::with_source(format!("Failed to read file: {}", file_path), e)
         })?;
         let content_bytes = general_purpose::STANDARD.encode(&buffer);
 
         let filename = file_path
             .split('/')
             .next_back()
-            .ok_or_else(|| KindleError {
-                message: "Failed to get filename from file path".to_string(),
-            })?
+            .ok_or_else(|| KindleError::new("Failed to get filename from file path"))?
             .to_string();
 
         // Create recipients list
@@ -109,9 +107,7 @@ impl<'a> KindleService<'a> {
             .json(&email_payload)
             .send()
             .await
-            .map_err(|e| KindleError {
-                message: format!("Failed to send email: {}", e),
-            })?;
+            .map_err(|e| KindleError::with_source("Failed to send email", e))?;
 
         if response.status().is_success() {
             info!("Email with attachment sent successfully!");
@@ -122,17 +118,16 @@ impl<'a> KindleService<'a> {
                 response
                     .bytes()
                     .await
-                    .map_err(|e| KindleError {
-                        message: format!("Failed to read response: {}", e),
-                    })?
+                    .map_err(|e| KindleError::with_source("Failed to read error response", e))?
                     .to_vec(),
             )
-            .map_err(|e| KindleError {
-                message: format!("Failed to convert response to string: {}", e),
+            .map_err(|e| {
+                KindleError::with_source("Failed to convert error response to string", e)
             })?;
-            Err(KindleError {
-                message: format!("Failed to send email: {:?} {:?}", response_status, message),
-            })
+            Err(KindleError::new(format!(
+                "Failed to send email: {} {}",
+                response_status, message
+            )))
         }
     }
 }

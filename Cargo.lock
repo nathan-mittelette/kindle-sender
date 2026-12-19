@@ -946,10 +946,12 @@ dependencies = [
  "dirs",
  "env_logger",
  "log",
+ "rand",
  "reqwest",
  "serde",
  "serde_json",
  "tokio",
+ "url",
  "warp",
 ]
 

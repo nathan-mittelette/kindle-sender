@@ -19,7 +19,7 @@ A Rust CLI application that automatically sends e-book files to your Kindle devi
 
 ### Prerequisites
 
-- [Rust](https://www.rust-lang.org/tools/install) (2021 edition or later)
+- [Rust](https://www.rust-lang.org/tools/install) (1.85 or later, edition 2024)
 - Microsoft Azure account with an application registered
 - Kindle device with Send-to-Kindle email address
 
@@ -50,9 +50,14 @@ Create a `config.json` file in the project root directory with the following str
   "azure": {
     "client_id": "your-azure-app-client-id",
     "client_secret": "your-azure-app-client-secret",
-    "tenant_id": "common"
+    "tenant_id": "common",
+    "login_hint": "optional-email@example.com",
+    "domain_hint": "optional-domain.com"
   }
 }
+```
+
+`login_hint` and `domain_hint` are optional and can be omitted. They pre-fill the Microsoft login form (email address and domain) during the interactive authentication flow.
 ```
 
 ### Azure Application Setup
@@ -75,9 +80,9 @@ kindle-sender send
 ```
 
 When you run the application for the first time, it will:
-1. Open a browser window for you to authenticate with your Microsoft account
+1. Print a URL to open in your browser to authenticate with your Microsoft account (the app listens for the OAuth callback on `http://localhost:8080/callback`)
 2. Ask for permission to send emails on your behalf
-3. Store the authentication token securely for future use
+3. Store the authentication token in `~/.kindle_sender/auth.json` for future use
 
 ## 📁 Project Structure
 
@@ -92,9 +97,10 @@ When you run the application for the first time, it will:
 
 ## 🔒 Security
 
-- Authentication tokens are stored securely in the user's home directory
-- Application uses OAuth 2.0 flow with proper token refresh
-- No plaintext credentials are stored in the application
+- **Configuration file**: `config.json` contains your Azure `client_secret` in plaintext. It is excluded from git via `.gitignore`, but treat it as a secret and do not share it.
+- **Token storage**: OAuth tokens (including the refresh token) are stored in `~/.kindle_sender/auth.json`. On Unix, the directory is created with `0700` permissions and the file with `0600` (owner-only).
+- **OAuth flow**: the application uses the OAuth 2.0 authorization code flow with a cryptographically random `state` parameter to protect the local callback against CSRF. All authorization URL parameters are percent-encoded.
+- **Token lifecycle**: cached tokens are reused until expiry, then refreshed automatically. If the refresh fails (e.g. revoked refresh token), the application falls back to a full interactive authentication. Delete `~/.kindle_sender/auth.json` to force re-authentication manually.
 
 ## 🛠️ Development
 
@@ -108,6 +114,13 @@ cargo build
 
 # Release build with maximum size optimizations
 cargo build --release
+
+# Run the test suite
+cargo test
+
+# Lint and format checks
+cargo clippy --all-targets
+cargo fmt --check
 ```
 
 ### Adding Support for New File Types
