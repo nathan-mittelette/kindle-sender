@@ -123,8 +123,8 @@ impl<'a> AzureService<'a> {
                     Ok(mut new_token_response) => {
                         new_token_response.expires_at =
                             Some(Utc::now().timestamp() + new_token_response.expires_in as i64);
-                        Self::write_token_to_file(&auth_file_path, &new_token_response)?;
                         Self::inspect_token(&new_token_response)?;
+                        Self::write_token_to_file(&auth_file_path, &new_token_response)?;
                         return Ok(new_token_response.access_token);
                     }
                     Err(e) => {
@@ -198,10 +198,11 @@ impl<'a> AzureService<'a> {
         // Calculate the expiration time
         token_response.expires_at = Some(Utc::now().timestamp() + token_response.expires_in as i64);
 
+        Self::inspect_token(&token_response)?;
+
         // Store the token response
         Self::write_token_to_file(&auth_file_path, &token_response)?;
 
-        Self::inspect_token(&token_response)?;
         Ok(token_response.access_token)
     }
 
@@ -357,8 +358,24 @@ impl<'a> AzureService<'a> {
 
     /// Log the identity (upn / preferred_username) and scopes carried by the
     /// access token, and fail early if the Mail.Send scope is missing.
+    ///
+    /// Microsoft Graph access tokens are not always decodable JWTs: tokens for
+    /// Microsoft services can use a special format, and may be encrypted for
+    /// consumer (Microsoft account) users. An opaque token is therefore
+    /// accepted with a warning instead of failing: Graph enforces permissions
+    /// server-side, and a missing scope will surface as an error on send.
     fn inspect_token(token_response: &TokenResponse) -> Result<(), KindleError> {
-        let claims = Self::decode_jwt_payload(&token_response.access_token)?;
+        let claims = match Self::decode_jwt_payload(&token_response.access_token) {
+            Ok(claims) => claims,
+            Err(e) => {
+                warn!(
+                    "Access token is not a decodable JWT: {}. Skipping local scope \
+                     verification; Microsoft Graph enforces permissions server-side.",
+                    e
+                );
+                return Ok(());
+            }
+        };
 
         let identity = claims
             .get("upn")
@@ -558,5 +575,50 @@ mod tests {
         assert!(!pairs.contains_key("login_hint"));
         assert!(!pairs.contains_key("domain_hint"));
         assert_eq!(pairs.get("state").unwrap(), "test-state");
+    }
+
+    fn token_response_with_access_token(access_token: String) -> TokenResponse {
+        TokenResponse {
+            access_token,
+            refresh_token: None,
+            id_token: None,
+            expires_in: 3600,
+            token_type: "Bearer".to_string(),
+            expires_at: None,
+        }
+    }
+
+    fn fake_jwt(payload: &str) -> String {
+        let encoded = general_purpose::URL_SAFE_NO_PAD.encode(payload);
+        format!("e30.{}.signature", encoded)
+    }
+
+    #[test]
+    fn inspect_token_accepts_opaque_token() {
+        let token = token_response_with_access_token("opaque-token-without-dots".to_string());
+        assert!(AzureService::inspect_token(&token).is_ok());
+    }
+
+    #[test]
+    fn inspect_token_accepts_undecodable_token() {
+        let token = token_response_with_access_token("header.!!!invalid-base64!!!.sig".to_string());
+        assert!(AzureService::inspect_token(&token).is_ok());
+    }
+
+    #[test]
+    fn inspect_token_accepts_jwt_with_mail_send_scope() {
+        let token = token_response_with_access_token(fake_jwt(
+            r#"{"upn":"user@example.com","scp":"Mail.Send User.Read"}"#,
+        ));
+        assert!(AzureService::inspect_token(&token).is_ok());
+    }
+
+    #[test]
+    fn inspect_token_rejects_jwt_without_mail_send_scope() {
+        let token = token_response_with_access_token(fake_jwt(
+            r#"{"upn":"user@example.com","scp":"User.Read"}"#,
+        ));
+        let err = AzureService::inspect_token(&token).unwrap_err();
+        assert!(err.message.contains("Mail.Send"));
     }
 }
