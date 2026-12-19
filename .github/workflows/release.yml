@@ -1,0 +1,70 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to release (must start with v, e.g. v0.1.0)"
+        required: true
+        type: string
+      draft:
+        description: "Create the release as a draft"
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust target
+        run: rustup target add x86_64-unknown-linux-gnu
+
+      - name: Build
+        run: cargo build --locked --release --target x86_64-unknown-linux-gnu
+
+      - name: Package binary
+        run: |
+          set -euo pipefail
+          strip target/x86_64-unknown-linux-gnu/release/kindle-sender
+          mkdir -p dist
+          cp target/x86_64-unknown-linux-gnu/release/kindle-sender dist/kindle-sender-linux-amd64
+          cd dist
+          sha256sum kindle-sender-linux-amd64 > kindle-sender-linux-amd64.sha256
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+            DRAFT="${{ inputs.draft }}"
+          else
+            TAG="${{ github.ref_name }}"
+            DRAFT="false"
+          fi
+          if [[ "$TAG" != v* ]]; then
+            echo "Tag must start with v (got: $TAG)"
+            exit 1
+          fi
+          EXTRA=()
+          if [ "$DRAFT" = "true" ]; then
+            EXTRA+=(--draft)
+          fi
+          echo "Creating release $TAG (draft=$DRAFT)"
+          gh release create "$TAG" \
+            dist/kindle-sender-linux-amd64 \
+            dist/kindle-sender-linux-amd64.sha256 \
+            --title "$TAG" \
+            --generate-notes \
+            "${EXTRA[@]}"
