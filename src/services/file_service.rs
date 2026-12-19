@@ -31,14 +31,13 @@ impl FileService {
     /// * `Result<Vec<String>, KindleError>` - List of file paths or an error
     pub fn list_file_in_directory(&self, directory: &str) -> Result<Vec<String>, KindleError> {
         let mut files = Vec::new();
-        let paths = std::fs::read_dir(directory).map_err(|e| KindleError {
-            message: format!("Error reading directory: {}", e),
+        let paths = std::fs::read_dir(directory).map_err(|e| {
+            KindleError::with_source(format!("Error reading directory: {}", directory), e)
         })?;
 
         for path in paths {
-            let path = path.map_err(|e| KindleError {
-                message: format!("Error reading path: {}", e),
-            })?;
+            let path =
+                path.map_err(|e| KindleError::with_source("Error reading directory entry", e))?;
             if path.path().is_file() {
                 files.push(path.path().to_string_lossy().to_string());
             }
@@ -62,17 +61,21 @@ impl FileService {
         destination_dir: Q,
     ) -> Result<(), KindleError> {
         // Create destination directory if it doesn't exist
-        fs::create_dir_all(&destination_dir).map_err(|e| KindleError {
-            message: format!("Failed to create destination directory: {}", e),
+        fs::create_dir_all(&destination_dir).map_err(|e| {
+            KindleError::with_source(
+                format!(
+                    "Failed to create destination directory: {}",
+                    destination_dir.as_ref().display()
+                ),
+                e,
+            )
         })?;
 
         // Get filename from the source path
         let filename = source
             .as_ref()
             .file_name()
-            .ok_or_else(|| KindleError {
-                message: "Invalid source path: no filename".to_string(),
-            })?
+            .ok_or_else(|| KindleError::new("Invalid source path: no filename"))?
             .to_string_lossy()
             .to_string();
 
@@ -80,13 +83,15 @@ impl FileService {
         let destination = destination_dir.as_ref().join(filename);
 
         // Move the file
-        fs::rename(&source, &destination).map_err(|e| KindleError {
-            message: format!(
-                "Failed to move file from {:?} to {:?}: {}",
-                source.as_ref(),
-                destination,
-                e
-            ),
+        fs::rename(&source, &destination).map_err(|e| {
+            KindleError::with_source(
+                format!(
+                    "Failed to move file from {} to {}",
+                    source.as_ref().display(),
+                    destination.display()
+                ),
+                e,
+            )
         })?;
 
         Ok(())

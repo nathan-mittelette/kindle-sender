@@ -36,3 +36,36 @@ impl TokenResponse {
         false
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn token_response(expires_at: Option<i64>) -> TokenResponse {
+        TokenResponse {
+            access_token: "access".to_string(),
+            refresh_token: Some("refresh".to_string()),
+            id_token: None,
+            expires_in: 3600,
+            token_type: "Bearer".to_string(),
+            expires_at,
+        }
+    }
+
+    #[test]
+    fn token_without_expiry_is_invalid() {
+        assert!(!token_response(None).is_token_valid());
+    }
+
+    #[test]
+    fn token_with_future_expiry_is_valid() {
+        let future = Utc::now().timestamp() + 3600;
+        assert!(token_response(Some(future)).is_token_valid());
+    }
+
+    #[test]
+    fn token_with_past_expiry_is_invalid() {
+        let past = Utc::now().timestamp() - 3600;
+        assert!(!token_response(Some(past)).is_token_valid());
+    }
+}

@@ -25,9 +25,11 @@ impl ConfigService {
     pub fn read_config() -> Result<Config, KindleError> {
         // Read configuration from the JSON file
         let config_path = "./config.json";
-        let config = Config::from_file(config_path).map_err(|e| KindleError {
-            message: format!("Error reading configuration file ({}): {}", config_path, e),
-        })?;
-        Ok(config)
+        Config::from_file(config_path).map_err(|e| {
+            KindleError::with_source(
+                format!("Error reading configuration file ({})", config_path),
+                e,
+            )
+        })
     }
 }

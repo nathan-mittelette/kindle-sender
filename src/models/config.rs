@@ -2,8 +2,8 @@
 //!
 //! This module defines the configuration data structures for the application.
 
+use crate::models::KindleError;
 use serde::{Deserialize, Serialize};
-use std::error::Error;
 use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
@@ -52,14 +52,25 @@ impl Config {
     ///
     /// # Returns
     ///
-    /// * `Result<Self, Box<dyn Error>>` - The loaded configuration or an error
-    pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self, Box<dyn Error>> {
+    /// * `Result<Self, KindleError>` - The loaded configuration or an error
+    pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self, KindleError> {
+        let path = path.as_ref();
         // Open the file
-        let file = File::open(path)?;
+        let file = File::open(path).map_err(|e| {
+            KindleError::with_source(
+                format!("Failed to open configuration file {}", path.display()),
+                e,
+            )
+        })?;
         let reader = BufReader::new(file);
 
         // Deserialize the JSON
-        let config: Config = serde_json::from_reader(reader)?;
+        let config: Config = serde_json::from_reader(reader).map_err(|e| {
+            KindleError::with_source(
+                format!("Failed to parse configuration file {}", path.display()),
+                e,
+            )
+        })?;
         Ok(config)
     }
 

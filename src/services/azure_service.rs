@@ -4,16 +4,15 @@
 //! including token acquisition, refresh, and storage.
 
 use std::collections::HashMap;
-use std::error::Error;
 use std::fs;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use base64::{engine::general_purpose, Engine as _};
+use base64::{Engine as _, engine::general_purpose};
 use chrono::Utc;
-use log::info;
+use log::{info, warn};
 use reqwest::Client;
 use tokio::sync::oneshot;
 use warp::Filter;
@@ -45,8 +44,6 @@ impl<'a> AzureService<'a> {
     /// * `client_secret` - The Azure application client secret
     /// * `tenant_id` - The Azure tenant ID
     /// * `callback_url` - The OAuth callback URL
-    /// * `login_hint` - Optional email address to pre-fill the login form
-    /// * `domain_hint` - Optional domain to pre-select in the login form
     ///
     /// # Returns
     ///
@@ -104,7 +101,7 @@ impl<'a> AzureService<'a> {
     /// This method will:
     /// 1. Try to use a cached token if it's still valid
     /// 2. Try to refresh the token if it's expired but we have a refresh token
-    /// 3. Start a new authentication flow if needed
+    /// 3. Start a new authentication flow if needed or if the refresh fails
     ///
     /// # Returns
     ///
@@ -112,7 +109,9 @@ impl<'a> AzureService<'a> {
     pub async fn authenticate(&self) -> Result<String, KindleError> {
         info!("Authenticating with Azure...");
 
-        let auth_file_path = dirs::home_dir().unwrap().join(".kindle_sender/auth.json");
+        let auth_file_path = dirs::home_dir()
+            .ok_or_else(|| KindleError::new("Could not determine the user home directory"))?
+            .join(".kindle_sender/auth.json");
 
         // Check if the auth file exists and read the token
         if let Ok(token_response) = Self::read_token_from_file(&auth_file_path) {
@@ -120,38 +119,27 @@ impl<'a> AzureService<'a> {
                 Self::inspect_token(&token_response)?;
                 return Ok(token_response.access_token);
             } else if let Some(refresh_token) = &token_response.refresh_token {
-                let new_token_response =
-                    self.refresh_access_token(refresh_token)
-                        .await
-                        .map_err(|e| KindleError {
-                            message: format!("Error refreshing token: {}", e),
-                        })?;
-                Self::write_token_to_file(&auth_file_path, &new_token_response).map_err(|e| {
-                    KindleError {
-                        message: format!("Error writing token to file: {}", e),
+                match self.refresh_access_token(refresh_token).await {
+                    Ok(mut new_token_response) => {
+                        new_token_response.expires_at =
+                            Some(Utc::now().timestamp() + new_token_response.expires_in as i64);
+                        Self::write_token_to_file(&auth_file_path, &new_token_response)?;
+                        Self::inspect_token(&new_token_response)?;
+                        return Ok(new_token_response.access_token);
                     }
-                })?;
-                Self::inspect_token(&new_token_response)?;
-                return Ok(new_token_response.access_token);
+                    Err(e) => {
+                        warn!(
+                            "Failed to refresh access token: {}. Falling back to interactive authentication.",
+                            e
+                        );
+                    }
+                }
             }
         }
 
-        let scopes = "offline_access%20Mail.Send";
-
-        let mut auth_url = format!(
-            "https://login.microsoftonline.com/{}/oauth2/v2.0/authorize?client_id={}&response_type=code&redirect_uri={}&response_mode=query&scope={}",
-            self.tenant_id, self.client_id, self.callback_url, scopes
-        );
-
-        // Add login hint if provided
-        if let Some(hint) = self.login_hint {
-            auth_url.push_str(&format!("&login_hint={}", hint));
-        }
-
-        // Add domain hint if provided (fallback if login_hint doesn't work)
-        if let Some(domain) = self.domain_hint {
-            auth_url.push_str(&format!("&domain_hint={}", domain));
-        }
+        // Generate a random state to protect the callback against CSRF
+        let state = Self::generate_state();
+        let auth_url = self.build_auth_url(&state)?;
 
         info!(
             "Please open the following URL in your browser:\n{}",
@@ -163,13 +151,33 @@ impl<'a> AzureService<'a> {
         let tx = Arc::new(Mutex::new(Some(tx)));
 
         // Warp filter to handle the redirect
+        let expected_state = state.clone();
         let callback_route = warp::path("callback")
             .and(warp::query::<HashMap<String, String>>())
             .map(move |query: HashMap<String, String>| {
-                if let Some(code) = query.get("code") {
-                    if let Some(tx) = tx.lock().unwrap().take() {
-                        tx.send(code.clone()).ok();
-                    }
+                let result = if let Some(error) = query.get("error") {
+                    let description = query
+                        .get("error_description")
+                        .map(String::as_str)
+                        .unwrap_or("no description provided");
+                    Err(KindleError::new(format!(
+                        "Authorization failed: {} ({})",
+                        error, description
+                    )))
+                } else if query.get("state").map(String::as_str) != Some(expected_state.as_str())
+                {
+                    Err(KindleError::new(
+                        "State mismatch in OAuth callback: the response does not match the request (possible CSRF attempt)",
+                    ))
+                } else if let Some(code) = query.get("code") {
+                    Ok(code.clone())
+                } else {
+                    Err(KindleError::new(
+                        "Missing authorization code in OAuth callback",
+                    ))
+                };
+                if let Some(tx) = tx.lock().unwrap().take() {
+                    tx.send(result).ok();
                 }
                 warp::reply::html("You can close this tab and return to the CLI.")
             });
@@ -178,28 +186,65 @@ impl<'a> AzureService<'a> {
         tokio::spawn(warp::serve(callback_route).run(([127, 0, 0, 1], 8080)));
 
         // Wait for the auth code
-        let auth_code = rx.await.map_err(|_| KindleError {
-            message: "Failed to receive auth code".to_string(),
-        })?;
+        let auth_code = rx
+            .await
+            .map_err(|_| KindleError::new("Failed to receive auth code"))??;
 
         // Exchange the auth code for a token
         let mut token_response = self
             .exchange_code_for_token(auth_code, self.callback_url)
-            .await
-            .map_err(|e| KindleError {
-                message: format!("Error exchanging code for token: {}", e),
-            })?;
+            .await?;
 
         // Calculate the expiration time
         token_response.expires_at = Some(Utc::now().timestamp() + token_response.expires_in as i64);
 
         // Store the token response
-        Self::write_token_to_file(&auth_file_path, &token_response).map_err(|e| KindleError {
-            message: format!("Error writing token to file: {}", e),
-        })?;
+        Self::write_token_to_file(&auth_file_path, &token_response)?;
 
         Self::inspect_token(&token_response)?;
         Ok(token_response.access_token)
+    }
+
+    /// Build the OAuth authorization URL with properly encoded query parameters
+    ///
+    /// # Arguments
+    ///
+    /// * `state` - Random state value to validate the callback against
+    ///
+    /// # Returns
+    ///
+    /// * `Result<url::Url, KindleError>` - The authorization URL or an error
+    fn build_auth_url(&self, state: &str) -> Result<url::Url, KindleError> {
+        let mut url = url::Url::parse(&format!(
+            "https://login.microsoftonline.com/{}/oauth2/v2.0/authorize",
+            self.tenant_id
+        ))
+        .map_err(|e| KindleError::with_source("Failed to build the authorization URL", e))?;
+
+        let mut pairs = url.query_pairs_mut();
+        pairs
+            .append_pair("client_id", self.client_id)
+            .append_pair("response_type", "code")
+            .append_pair("redirect_uri", self.callback_url)
+            .append_pair("response_mode", "query")
+            .append_pair("scope", "offline_access Mail.Send")
+            .append_pair("state", state);
+        if let Some(hint) = self.login_hint {
+            pairs.append_pair("login_hint", hint);
+        }
+        if let Some(domain) = self.domain_hint {
+            pairs.append_pair("domain_hint", domain);
+        }
+        drop(pairs);
+
+        Ok(url)
+    }
+
+    /// Generate a cryptographically secure random state for the OAuth flow
+    fn generate_state() -> String {
+        let mut bytes = [0u8; 32];
+        rand::fill(&mut bytes);
+        general_purpose::URL_SAFE_NO_PAD.encode(bytes)
     }
 
     /// Exchange an authorization code for an access token
@@ -211,12 +256,12 @@ impl<'a> AzureService<'a> {
     ///
     /// # Returns
     ///
-    /// * `Result<TokenResponse, Box<dyn Error>>` - Token response or an error
+    /// * `Result<TokenResponse, KindleError>` - Token response or an error
     async fn exchange_code_for_token(
         &self,
         auth_code: String,
         redirect_uri: &str,
-    ) -> Result<TokenResponse, Box<dyn Error>> {
+    ) -> Result<TokenResponse, KindleError> {
         let client = Client::new();
         let params = [
             ("client_id", self.client_id),
@@ -227,18 +272,19 @@ impl<'a> AzureService<'a> {
             ("client_secret", self.client_secret),
         ];
 
-        let res = client
+        let response = client
             .post(format!(
                 "https://login.microsoftonline.com/{}/oauth2/v2.0/token",
                 self.tenant_id
             ))
             .form(&params)
             .send()
-            .await?
-            .json()
-            .await?;
+            .await
+            .map_err(|e| {
+                KindleError::with_source("Failed to contact the Microsoft token endpoint", e)
+            })?;
 
-        Ok(res)
+        Self::decode_token_response(response).await
     }
 
     /// Refresh an access token using a refresh token
@@ -249,52 +295,70 @@ impl<'a> AzureService<'a> {
     ///
     /// # Returns
     ///
-    /// * `Result<TokenResponse, Box<dyn Error>>` - New token response or an error
+    /// * `Result<TokenResponse, KindleError>` - New token response or an error
     async fn refresh_access_token(
         &self,
         refresh_token: &str,
-    ) -> Result<TokenResponse, Box<dyn Error>> {
+    ) -> Result<TokenResponse, KindleError> {
         let client = Client::new();
         let params = [
             ("client_id", self.client_id),
-            ("scope", "Mail.Send%20offline_access"),
+            ("scope", "Mail.Send offline_access"),
             ("refresh_token", refresh_token),
             ("grant_type", "refresh_token"),
             ("client_secret", self.client_secret),
         ];
 
-        let res = client
+        let response = client
             .post(format!(
                 "https://login.microsoftonline.com/{}/oauth2/v2.0/token",
                 self.tenant_id
             ))
             .form(&params)
             .send()
-            .await?
-            .json::<TokenResponse>()
-            .await?;
+            .await
+            .map_err(|e| {
+                KindleError::with_source("Failed to contact the Microsoft token endpoint", e)
+            })?;
 
-        Ok(res)
+        Self::decode_token_response(response).await
+    }
+
+    /// Decode a token endpoint response, surfacing Azure error details on failure
+    async fn decode_token_response(
+        response: reqwest::Response,
+    ) -> Result<TokenResponse, KindleError> {
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            return Err(KindleError::new(format!(
+                "Microsoft token endpoint returned {}: {}",
+                status, body
+            )));
+        }
+        response.json::<TokenResponse>().await.map_err(|e| {
+            KindleError::with_source("Failed to decode the token endpoint response", e)
+        })
     }
 
     /// Decode the payload of a JWT (no signature verification, display only)
-    fn decode_jwt_payload(token: &str) -> Result<serde_json::Value, Box<dyn Error>> {
+    fn decode_jwt_payload(token: &str) -> Result<serde_json::Value, KindleError> {
         let payload = token
             .split('.')
             .nth(1)
-            .ok_or("Invalid JWT: no payload segment")?;
-        let bytes = general_purpose::URL_SAFE_NO_PAD.decode(payload)?;
-        let value: serde_json::Value = serde_json::from_slice(&bytes)?;
+            .ok_or_else(|| KindleError::new("Invalid JWT: no payload segment"))?;
+        let bytes = general_purpose::URL_SAFE_NO_PAD
+            .decode(payload)
+            .map_err(|e| KindleError::with_source("Failed to decode JWT payload", e))?;
+        let value: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|e| KindleError::with_source("Failed to parse JWT payload", e))?;
         Ok(value)
     }
 
     /// Log the identity (upn / preferred_username) and scopes carried by the
     /// access token, and fail early if the Mail.Send scope is missing.
     fn inspect_token(token_response: &TokenResponse) -> Result<(), KindleError> {
-        let claims =
-            Self::decode_jwt_payload(&token_response.access_token).map_err(|e| KindleError {
-                message: format!("Failed to decode access token: {}", e),
-            })?;
+        let claims = Self::decode_jwt_payload(&token_response.access_token)?;
 
         let identity = claims
             .get("upn")
@@ -306,13 +370,11 @@ impl<'a> AzureService<'a> {
         info!("Token identity: {} | scopes: {}", identity, scp);
 
         if !scp.split_whitespace().any(|s| s == "Mail.Send") {
-            return Err(KindleError {
-                message: format!(
-                    "Access token is missing the Mail.Send scope (scp: '{}'). \
-                     Delete ~/.kindle_sender/auth.json and re-authenticate.",
-                    scp
-                ),
-            });
+            return Err(KindleError::new(format!(
+                "Access token is missing the Mail.Send scope (scp: '{}'). \
+                 Delete ~/.kindle_sender/auth.json and re-authenticate.",
+                scp
+            )));
         }
         Ok(())
     }
@@ -325,20 +387,38 @@ impl<'a> AzureService<'a> {
     ///
     /// # Returns
     ///
-    /// * `Result<TokenResponse, Box<dyn Error>>` - Token response or an error
-    fn read_token_from_file(file_path: &PathBuf) -> Result<TokenResponse, Box<dyn Error>> {
+    /// * `Result<TokenResponse, KindleError>` - Token response or an error
+    fn read_token_from_file(file_path: &PathBuf) -> Result<TokenResponse, KindleError> {
         if file_path.exists() {
-            let mut file = File::open(file_path)?;
+            let mut file = File::open(file_path).map_err(|e| {
+                KindleError::with_source(
+                    format!("Failed to open token file {}", file_path.display()),
+                    e,
+                )
+            })?;
             let mut contents = String::new();
-            file.read_to_string(&mut contents)?;
-            let token_response: TokenResponse = serde_json::from_str(&contents)?;
+            file.read_to_string(&mut contents).map_err(|e| {
+                KindleError::with_source(
+                    format!("Failed to read token file {}", file_path.display()),
+                    e,
+                )
+            })?;
+            let token_response: TokenResponse = serde_json::from_str(&contents).map_err(|e| {
+                KindleError::with_source(
+                    format!("Failed to parse token file {}", file_path.display()),
+                    e,
+                )
+            })?;
             Ok(token_response)
         } else {
-            Err("File not found".into())
+            Err(KindleError::new("Token file not found"))
         }
     }
 
     /// Write a token to a file
+    ///
+    /// The file is created with owner-only permissions (0600 on Unix) because
+    /// it contains sensitive OAuth tokens.
     ///
     /// # Arguments
     ///
@@ -347,17 +427,136 @@ impl<'a> AzureService<'a> {
     ///
     /// # Returns
     ///
-    /// * `Result<(), Box<dyn Error>>` - Success or an error
+    /// * `Result<(), KindleError>` - Success or an error
     fn write_token_to_file(
         file_path: &PathBuf,
         token_response: &TokenResponse,
-    ) -> Result<(), Box<dyn Error>> {
+    ) -> Result<(), KindleError> {
         if let Some(parent_dir) = file_path.parent() {
-            fs::create_dir_all(parent_dir)?;
+            fs::create_dir_all(parent_dir).map_err(|e| {
+                KindleError::with_source(
+                    format!("Failed to create directory {}", parent_dir.display()),
+                    e,
+                )
+            })?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(parent_dir, fs::Permissions::from_mode(0o700)).map_err(
+                    |e| {
+                        KindleError::with_source(
+                            format!(
+                                "Failed to restrict permissions on directory {}",
+                                parent_dir.display()
+                            ),
+                            e,
+                        )
+                    },
+                )?;
+            }
         }
-        let mut file = File::create(file_path)?;
-        let json = serde_json::to_string(token_response)?;
-        file.write_all(json.as_bytes())?;
+
+        let json = serde_json::to_string(token_response)
+            .map_err(|e| KindleError::with_source("Failed to serialize token response", e))?;
+
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(file_path).map_err(|e| {
+            KindleError::with_source(
+                format!("Failed to open token file {}", file_path.display()),
+                e,
+            )
+        })?;
+        file.write_all(json.as_bytes()).map_err(|e| {
+            KindleError::with_source(
+                format!("Failed to write token file {}", file_path.display()),
+                e,
+            )
+        })?;
+
+        // Also restrict permissions when the file already existed
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(file_path, fs::Permissions::from_mode(0o600)).map_err(|e| {
+                KindleError::with_source(
+                    format!(
+                        "Failed to restrict permissions on token file {}",
+                        file_path.display()
+                    ),
+                    e,
+                )
+            })?;
+        }
+
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn service_with_hints() -> AzureService<'static> {
+        AzureService::with_hints(
+            "client-id",
+            "client-secret",
+            "common",
+            "http://localhost:8080/callback",
+            Some("user+test@example.com"),
+            Some("example.com"),
+        )
+    }
+
+    #[test]
+    fn generated_state_is_url_safe_and_unique() {
+        let a = AzureService::generate_state();
+        let b = AzureService::generate_state();
+        assert_eq!(a.len(), 43);
+        assert!(
+            a.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        );
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn auth_url_encodes_query_parameters() {
+        let url = service_with_hints().build_auth_url("test-state").unwrap();
+        let pairs: HashMap<String, String> = url.query_pairs().into_owned().collect();
+
+        assert_eq!(url.path(), "/common/oauth2/v2.0/authorize");
+        assert_eq!(pairs.get("client_id").unwrap(), "client-id");
+        assert_eq!(pairs.get("response_type").unwrap(), "code");
+        assert_eq!(
+            pairs.get("redirect_uri").unwrap(),
+            "http://localhost:8080/callback"
+        );
+        assert_eq!(pairs.get("response_mode").unwrap(), "query");
+        assert_eq!(pairs.get("scope").unwrap(), "offline_access Mail.Send");
+        assert_eq!(pairs.get("state").unwrap(), "test-state");
+        assert_eq!(pairs.get("login_hint").unwrap(), "user+test@example.com");
+        assert_eq!(pairs.get("domain_hint").unwrap(), "example.com");
+    }
+
+    #[test]
+    fn auth_url_omits_missing_hints() {
+        let service = AzureService::new(
+            "client-id",
+            "client-secret",
+            "common",
+            "http://localhost:8080/callback",
+        );
+        let url = service.build_auth_url("test-state").unwrap();
+        let pairs: HashMap<String, String> = url.query_pairs().into_owned().collect();
+
+        assert!(!pairs.contains_key("login_hint"));
+        assert!(!pairs.contains_key("domain_hint"));
+        assert_eq!(pairs.get("state").unwrap(), "test-state");
     }
 }

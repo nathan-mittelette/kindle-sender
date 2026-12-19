@@ -1,8 +1,8 @@
 //! # Send Command
 //!
-//! This module implements the "send" command for sending e-books to Kindle devices.
+//! This module implements the "send" command for sending e-book files to Kindle devices.
 
-use log::{error, info};
+use log::info;
 
 use crate::models::KindleError;
 use crate::services::{AzureService, ConfigService, KindleService, SendService};
@@ -17,20 +17,12 @@ use crate::services::{AzureService, ConfigService, KindleService, SendService};
 /// * `Result<(), KindleError>` - Success or an error
 pub async fn execute_send_command() -> Result<(), KindleError> {
     // Read the configuration
-    let config_result = ConfigService::read_config();
-
-    if let Err(e) = config_result {
-        error!("Error reading configuration: {}", e.message);
-        return Err(e);
-    }
-
-    let config = config_result.unwrap();
+    let config = ConfigService::read_config()?;
 
     // Initialize AzureService with login hints if provided
-    let azure_service = if let (Some(login_hint), Some(domain_hint)) = (
-        &config.azure.login_hint,
-        &config.azure.domain_hint,
-    ) {
+    let azure_service = if let (Some(login_hint), Some(domain_hint)) =
+        (&config.azure.login_hint, &config.azure.domain_hint)
+    {
         AzureService::with_hints(
             &config.azure.client_id,
             &config.azure.client_secret,
@@ -73,16 +65,8 @@ pub async fn execute_send_command() -> Result<(), KindleError> {
     let send_service = SendService::new(azure_service, kindle_service, &config);
 
     // Send files
-    let result = send_service.send_files().await;
+    send_service.send_files().await?;
+    info!("Files sent successfully!");
 
-    match result {
-        Ok(_) => {
-            info!("Files sent successfully!");
-            Ok(())
-        }
-        Err(e) => {
-            error!("Error sending files: {}", e.message);
-            Err(e)
-        }
-    }
+    Ok(())
 }
